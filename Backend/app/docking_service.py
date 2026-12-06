@@ -18,7 +18,9 @@ Features:
 
 import os
 import re
+import gc
 import sys
+import ctypes
 import time
 import math
 import uuid
@@ -36,9 +38,15 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BIN_DIR = os.path.join(BASE_DIR, "bin")
 VINA_EXECUTABLE = os.path.join(BIN_DIR, "vina")
 RECEPTORS_DIR = os.path.join(BASE_DIR, "data", "receptors")
+MAPS_DIR = os.path.join(RECEPTORS_DIR, "maps")
 RUNS_DIR = os.path.join(BASE_DIR, "data", "docking_runs")
 
 os.makedirs(RUNS_DIR, exist_ok=True)
+
+# Limit retention and concurrency to stay within Render's 512 MB RAM ceiling
+MAX_DOCKING_JOBS = 8
+DOCKING_JOB_TTL_SECONDS = 900
+_DOCKING_SEMAPHORE = threading.Semaphore(1)
 
 # Target configurations with experimentally verified crystallographic coordinates
 TARGET_CONFIGS: Dict[str, Dict[str, Any]] = {
@@ -52,6 +60,7 @@ TARGET_CONFIGS: Dict[str, Dict[str, Any]] = {
         "description": "Murine Cyclooxygenase-2 in complex with selective inhibitor SC-558. The active site is fully homologous with human COX-2 (92% sequence identity, identical catalytic pocket).",
         "pdb_file": os.path.join(RECEPTORS_DIR, "6COX.pdb"),
         "pdbqt_file": os.path.join(RECEPTORS_DIR, "6COX.pdbqt"),
+        "map_prefix": os.path.join(MAPS_DIR, "6COX"),
         "center_x": 23.67,
         "center_y": 23.31,
         "center_z": 47.83,
@@ -71,6 +80,7 @@ TARGET_CONFIGS: Dict[str, Dict[str, Any]] = {
         "description": "Human EGFR kinase domain in complex with 4-anilinoquinazoline inhibitor Erlotinib (OSI-774, Tarceva). Captures the ATP-binding cleft in active conformation.",
         "pdb_file": os.path.join(RECEPTORS_DIR, "1M17.pdb"),
         "pdbqt_file": os.path.join(RECEPTORS_DIR, "1M17.pdbqt"),
+        "map_prefix": os.path.join(MAPS_DIR, "1M17"),
         "center_x": 22.01,
         "center_y": 0.25,
         "center_z": 52.79,
@@ -324,10 +334,32 @@ def prepare_ligand_pdbqt(smiles: str, out_path: str) -> Dict[str, Any]:
     }
 
 
-def parse_vina_output(stdout_text: str, output_pdbqt_path: str) -> Dict[str, Any]:
-    """Parse AutoDock Vina stdout output table and generated docked poses."""
+def _read_pose_strings(output_pdbqt_path: str) -> tuple[str, str]:
+    """Read docked PDBQT and extract Model 1 PDB coordinates from disk on demand."""
+    docked_pdbqt_str = ""
+    top_pose_pdb_str = ""
+    if output_pdbqt_path and os.path.isfile(output_pdbqt_path):
+        with open(output_pdbqt_path, "r") as f:
+            docked_pdbqt_str = f.read()
+
+        top_lines = []
+        in_model_1 = False
+        for line in docked_pdbqt_str.splitlines():
+            if line.startswith("MODEL 1") or line.startswith("MODEL        1"):
+                in_model_1 = True
+                continue
+            if in_model_1 and line.startswith("ENDMDL"):
+                break
+            if in_model_1 and (line.startswith("ATOM") or line.startswith("HETATM")):
+                top_lines.append(line[:66].ljust(66))
+        top_pose_pdb_str = "\n".join(top_lines)
+    return docked_pdbqt_str, top_pose_pdb_str
+
+
+def parse_vina_output(stdout_text: str, output_pdbqt_path: str, include_poses: bool = False) -> Dict[str, Any]:
+    """Parse AutoDock Vina stdout output table and optionally load pose text."""
     modes: List[Dict[str, Any]] = []
-    
+
     # Parse table lines: mode | affinity (kcal/mol) | rmsd l.b. | rmsd u.b.
     for line in stdout_text.splitlines():
         m = re.match(r"^\s*(\d+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)", line)
@@ -355,27 +387,10 @@ def parse_vina_output(stdout_text: str, output_pdbqt_path: str) -> Dict[str, Any
         affinity_level = "Weak Binding"
         affinity_badge = "Low affinity / non-specific binding"
 
-    # Extract top pose PDBQT
     docked_pdbqt_str = ""
     top_pose_pdb_str = ""
-    if os.path.isfile(output_pdbqt_path):
-        with open(output_pdbqt_path, "r") as f:
-            docked_pdbqt_str = f.read()
-
-        # Build clean PDB string for Model 1
-        top_lines = []
-        in_model_1 = False
-        for line in docked_pdbqt_str.splitlines():
-            if line.startswith("MODEL 1") or line.startswith("MODEL        1"):
-                in_model_1 = True
-                continue
-            if in_model_1 and line.startswith("ENDMDL"):
-                break
-            if in_model_1 and (line.startswith("ATOM") or line.startswith("HETATM")):
-                # Ensure clean PDB columns (omit charge/atype beyond col 66)
-                base = line[:66].ljust(66)
-                top_lines.append(base)
-        top_pose_pdb_str = "\n".join(top_lines)
+    if include_poses:
+        docked_pdbqt_str, top_pose_pdb_str = _read_pose_strings(output_pdbqt_path)
 
     return {
         "modes": modes,
@@ -445,6 +460,126 @@ def find_contact_residues(receptor_pdb_path: str, docked_pdbqt_path: str, distan
     return sorted(contact_residues.values(), key=lambda r: r["seq"])
 
 
+def _release_heap_memory() -> None:
+    """Trigger Python GC and Linux glibc malloc_trim(0) to return freed pages before Vina runs."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _cleanup_old_docking_jobs() -> None:
+    """Evict expired or excess docking jobs from memory and remove their disk artifacts."""
+    now = time.time()
+    dirs_to_remove: List[str] = []
+
+    with DOCKING_LOCK:
+        active_ids = set()
+        expired_ids = []
+        finished_items = []
+
+        for jid, info in DOCKING_JOBS.items():
+            status = info.get("status")
+            created_ts = float(info.get("created_ts") or now)
+            if status in ("Completed", "Failed"):
+                if (now - created_ts) > DOCKING_JOB_TTL_SECONDS:
+                    expired_ids.append(jid)
+                else:
+                    finished_items.append((created_ts, jid))
+            else:
+                active_ids.add(jid)
+
+        # Keep at most MAX_DOCKING_JOBS finished records
+        finished_items.sort()
+        excess = len(finished_items) - MAX_DOCKING_JOBS
+        if excess > 0:
+            for _, jid in finished_items[:excess]:
+                expired_ids.append(jid)
+
+        for jid in expired_ids:
+            DOCKING_JOBS.pop(jid, None)
+            dirs_to_remove.append(os.path.join(RUNS_DIR, jid))
+
+        known_ids = set(DOCKING_JOBS.keys())
+
+    for d in dirs_to_remove:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # Also remove any orphaned run directories left on disk
+    if os.path.isdir(RUNS_DIR):
+        try:
+            for entry in os.listdir(RUNS_DIR):
+                if entry in known_ids:
+                    continue
+                full_path = os.path.join(RUNS_DIR, entry)
+                if os.path.isdir(full_path):
+                    try:
+                        age = now - os.path.getmtime(full_path)
+                    except OSError:
+                        age = DOCKING_JOB_TTL_SECONDS + 1
+                    if age > 60:
+                        shutil.rmtree(full_path, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _has_precomputed_maps(map_prefix: Optional[str]) -> bool:
+    return bool(map_prefix and os.path.isfile(f"{map_prefix}.C_H.map"))
+
+
+def _run_vina_subprocess(
+    cmd: List[str],
+    timeout_seconds: int,
+    update_job_fn: Any,
+    milestones: List[tuple[int, str]],
+) -> tuple[int, str, str]:
+    """Execute AutoDock Vina subprocess with guaranteed cleanup on timeout or error."""
+    vina_proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
+
+    stop_ticker = threading.Event()
+
+    def progress_ticker():
+        idx = 0
+        while not stop_ticker.is_set():
+            if idx < len(milestones):
+                prog, msg = milestones[idx]
+                update_job_fn("Running", prog, msg)
+                idx += 1
+            stop_ticker.wait(1.0)
+
+    ticker_thread = threading.Thread(target=progress_ticker, daemon=True)
+    ticker_thread.start()
+
+    try:
+        stdout, stderr = vina_proc.communicate(timeout=timeout_seconds)
+        return vina_proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        vina_proc.kill()
+        try:
+            vina_proc.wait(timeout=5)
+        except Exception:
+            pass
+        raise TimeoutError(f"AutoDock Vina physics engine timed out after {timeout_seconds} seconds.")
+    except Exception:
+        if vina_proc.poll() is None:
+            vina_proc.kill()
+            try:
+                vina_proc.wait(timeout=5)
+            except Exception:
+                pass
+        raise
+    finally:
+        stop_ticker.set()
+        ticker_thread.join(timeout=1.0)
+
+
 def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustiveness: int = 4):
     """
     Worker function executed asynchronously to update status through each stage:
@@ -465,6 +600,16 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
                 DOCKING_JOBS[job_id]["stage_message"] = stage_msg
                 DOCKING_JOBS[job_id].update(kwargs)
 
+    ligand_pdbqt_path = os.path.join(job_dir, "ligand.pdbqt")
+    acquired = _DOCKING_SEMAPHORE.acquire(blocking=False)
+    if not acquired:
+        update_job(
+            "Queued",
+            10,
+            "Queued: waiting for active docking simulation to finish within memory budget…"
+        )
+        _DOCKING_SEMAPHORE.acquire()
+
     try:
         # Stage 1: Preparing Ligand
         update_job(
@@ -472,30 +617,29 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
             25,
             "Generating 3D conformer with RDKit ETKDGv3, adding polar hydrogens, and computing Gasteiger charges…"
         )
-        time.sleep(0.3)  # Brief pause for UI stage progression visibility
 
-        ligand_pdbqt_path = os.path.join(job_dir, "ligand.pdbqt")
         ligand_meta = prepare_ligand_pdbqt(smiles, ligand_pdbqt_path)
 
         # Stage 2: Preparing Protein
+        map_prefix = cfg.get("map_prefix")
+        use_maps = _has_precomputed_maps(map_prefix)
         update_job(
             "Preparing Protein",
             50,
-            f"Loading {cfg['pdb_id']} crystal receptor grid box at X:{cfg['center_x']} Y:{cfg['center_y']} Z:{cfg['center_z']}…"
+            (
+                f"Loading precomputed {cfg['pdb_id']} affinity maps at X:{cfg['center_x']} Y:{cfg['center_y']} Z:{cfg['center_z']}…"
+                if use_maps
+                else f"Loading {cfg['pdb_id']} crystal receptor grid box at X:{cfg['center_x']} Y:{cfg['center_y']} Z:{cfg['center_z']}…"
+            )
         )
-        time.sleep(0.3)
 
         receptor_pdbqt = cfg["pdbqt_file"]
-        if not os.path.isfile(receptor_pdbqt):
+        if not use_maps and not os.path.isfile(receptor_pdbqt):
             raise FileNotFoundError(f"Receptor PDBQT file not found: {receptor_pdbqt}")
 
         vina_bin = get_vina_binary()
         output_pdbqt = os.path.join(job_dir, "docked_poses.pdbqt")
 
-        # Determine optimal CPU threads and search exhaustiveness:
-        # On Linux cloud containers (Render, Docker, AWS), host CPU detection defaults to 64+ cores,
-        # causing extreme thread starvation under container CPU quota limits (0.1 - 0.5 vCPU).
-        # Forcing --cpu 1 (or 2 on local multicore machines) eliminates context switching.
         is_cloud = (
             sys.platform.startswith("linux") or
             bool(os.environ.get("RENDER")) or
@@ -503,44 +647,39 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
         )
         vina_cpu = 1 if is_cloud else min(2, max(1, os.cpu_count() or 1))
 
-        # On cloud containers (Render Free Tier with 0.1 vCPU throttling),
-        # exhaustiveness 1 runs in 2-3s with virtually identical binding affinity (<0.1 kcal/mol diff).
         if is_cloud:
             eff_exhaustiveness = 1 if exhaustiveness <= 2 else 2
         else:
             eff_exhaustiveness = max(1, min(exhaustiveness, 8))
 
         # Stage 3: Running AutoDock Vina
+        _release_heap_memory()
         update_job(
             "Running",
             75,
             f"AutoDock Vina physics engine running: Monte Carlo conformational search (Exhaustiveness: {eff_exhaustiveness}, CPU: {vina_cpu})…"
         )
 
-        cmd = [
+        common_args = [
+            "--ligand", ligand_pdbqt_path,
+            "--cpu", str(vina_cpu),
+            "--exhaustiveness", str(eff_exhaustiveness),
+            "--num_modes", "9",
+            "--out", output_pdbqt,
+        ]
+
+        receptor_cmd = [
             vina_bin,
             "--receptor", receptor_pdbqt,
-            "--ligand", ligand_pdbqt_path,
             "--center_x", str(cfg["center_x"]),
             "--center_y", str(cfg["center_y"]),
             "--center_z", str(cfg["center_z"]),
             "--size_x", str(cfg["size_x"]),
             "--size_y", str(cfg["size_y"]),
             "--size_z", str(cfg["size_z"]),
-            "--cpu", str(vina_cpu),
-            "--exhaustiveness", str(eff_exhaustiveness),
-            "--num_modes", "9",
-            "--out", output_pdbqt
+            *common_args,
         ]
 
-        vina_proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
-
-        # Dynamic progress milestones while Monte Carlo search is proceeding
         milestones = [
             (76, f"AutoDock Vina physics engine running: Monte Carlo conformational search (Exhaustiveness: {eff_exhaustiveness}, CPU: {vina_cpu})…"),
             (79, "Exploring conformational search space & ligand torsional degrees of freedom…"),
@@ -551,39 +690,32 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
         ]
 
         timeout_seconds = 60
-        proc_start = time.perf_counter()
 
-        # Background ticker updates progress smoothly without blocking process I/O
-        stop_ticker = threading.Event()
-        def progress_ticker():
-            idx = 0
-            while not stop_ticker.is_set():
-                if idx < len(milestones):
-                    prog, msg = milestones[idx]
-                    update_job("Running", prog, msg)
-                    idx += 1
-                stop_ticker.wait(1.0)
+        if use_maps:
+            maps_cmd = [vina_bin, "--maps", map_prefix, *common_args]
+            returncode, stdout, stderr = _run_vina_subprocess(
+                maps_cmd, timeout_seconds, update_job, milestones
+            )
+            # Safe fallback if ligand contains an exotic atom type absent from precomputed maps
+            if returncode != 0 and os.path.isfile(receptor_pdbqt):
+                err_lower = (stderr + stdout).lower()
+                if "map" in err_lower or "cannot open" in err_lower:
+                    logger.warning("Precomputed map fallback to receptor for job %s: %s", job_id, stderr.strip())
+                    returncode, stdout, stderr = _run_vina_subprocess(
+                        receptor_cmd, timeout_seconds, update_job, milestones
+                    )
+        else:
+            returncode, stdout, stderr = _run_vina_subprocess(
+                receptor_cmd, timeout_seconds, update_job, milestones
+            )
 
-        ticker_thread = threading.Thread(target=progress_ticker, daemon=True)
-        ticker_thread.start()
-
-        try:
-            stdout, stderr = vina_proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
-            vina_proc.kill()
-            stop_ticker.set()
-            raise TimeoutError(f"AutoDock Vina physics engine timed out after {timeout_seconds} seconds.")
-        finally:
-            stop_ticker.set()
-            ticker_thread.join(timeout=1.0)
-
-        if vina_proc.returncode != 0:
+        if returncode != 0:
             err_msg = stderr.strip() or stdout.strip()
             raise RuntimeError(f"AutoDock Vina execution error: {err_msg}")
 
-        # Stage 4: Parse & Complete
+        # Stage 4: Parse & Complete (store pose files on disk, keep only lightweight metadata in RAM)
         duration = round(time.perf_counter() - start_time, 2)
-        parsed = parse_vina_output(stdout, output_pdbqt)
+        parsed = parse_vina_output(stdout, output_pdbqt, include_poses=False)
 
         # Detect active site contact residues
         contacts = find_contact_residues(cfg["pdb_file"], output_pdbqt, distance_cutoff=4.5)
@@ -608,8 +740,6 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
             "docking_duration_seconds": duration,
             "completed_at": completed_at,
             "contact_residues": contacts,
-            "docked_pdbqt": parsed["docked_pdbqt"],
-            "top_pose_pdb": parsed["top_pose_pdb"]
         }
 
         update_job(
@@ -617,6 +747,7 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
             100,
             f"Docking completed in {duration}s! Best binding affinity: {parsed['top_affinity_kcal_mol']} kcal/mol.",
             result=result_payload,
+            pose_file=output_pdbqt,
             completed_at=completed_at,
             duration_seconds=duration
         )
@@ -624,6 +755,7 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
     except Exception as exc:
         duration = round(time.perf_counter() - start_time, 2)
         logger.exception("Docking simulation failed for job %s: %s", job_id, exc)
+        shutil.rmtree(job_dir, ignore_errors=True)
         update_job(
             "Failed",
             0,
@@ -631,10 +763,20 @@ def execute_docking_pipeline(job_id: str, smiles: str, target: str, exhaustivene
             error=str(exc),
             duration_seconds=duration
         )
+    finally:
+        if os.path.isfile(ligand_pdbqt_path):
+            try:
+                os.remove(ligand_pdbqt_path)
+            except OSError:
+                pass
+        _DOCKING_SEMAPHORE.release()
+        _cleanup_old_docking_jobs()
+        _release_heap_memory()
 
 
 def start_docking_job(smiles: str, target: str = "COX-2", exhaustiveness: int = 4) -> str:
     """Create a new docking job and start asynchronous processing."""
+    _cleanup_old_docking_jobs()
     canonical = normalize_target(target)
     job_id = str(uuid.uuid4())[:8]
 
@@ -651,6 +793,8 @@ def start_docking_job(smiles: str, target: str = "COX-2", exhaustiveness: int = 
             "smiles": smiles,
             "exhaustiveness": exhaustiveness,
             "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "created_ts": time.time(),
+            "pose_file": None,
             "result": None,
             "error": None
         }
@@ -666,12 +810,28 @@ def start_docking_job(smiles: str, target: str = "COX-2", exhaustiveness: int = 
 
 
 def get_docking_job_status(job_id: str) -> Optional[Dict[str, Any]]:
-    """Get current status and result for a specific docking job."""
+    """Get current status and result (reading pose structures from disk on demand)."""
     with DOCKING_LOCK:
         job = DOCKING_JOBS.get(job_id)
         if not job:
             return None
-        return dict(job)
+        snapshot = {
+            k: v for k, v in job.items()
+            if k not in ("pose_file", "created_ts")
+        }
+        pose_file = job.get("pose_file")
+        result_meta = dict(job["result"]) if job.get("result") else None
+
+    if result_meta is not None:
+        if pose_file and os.path.isfile(pose_file):
+            docked_pdbqt_str, top_pose_pdb_str = _read_pose_strings(pose_file)
+        else:
+            docked_pdbqt_str, top_pose_pdb_str = "", ""
+        result_meta["docked_pdbqt"] = docked_pdbqt_str
+        result_meta["top_pose_pdb"] = top_pose_pdb_str
+        snapshot["result"] = result_meta
+
+    return snapshot
 
 
 def run_docking_sync(smiles: str, target: str = "COX-2", exhaustiveness: int = 4) -> Dict[str, Any]:

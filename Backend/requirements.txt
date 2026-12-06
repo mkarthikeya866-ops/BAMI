@@ -1,17 +1,14 @@
 # ============================================================
-# BACKEND DEPENDENCIES
+# BACKEND RUNTIME DEPENDENCIES
 # ============================================================
 fastapi
 uvicorn[standard]
+python-dotenv
 numpy
 scipy
 joblib
 xgboost
 scikit-learn
-matplotlib
-pandas
 rdkit
-npm
 google-auth[requests]
-httpx
 reportlab

@@ -21,11 +21,29 @@ Inactive = Class 0
 # ==========================================================
 
 import os
+
+# Enforce single-threaded numerical/ML libraries before importing numpy/xgboost/rdkit
+# to prevent multi-core thread-pool & malloc-arena memory multiplication on Render (512 MB limit)
+for _env_key, _env_val in (
+    ("OMP_NUM_THREADS", "1"),
+    ("OPENBLAS_NUM_THREADS", "1"),
+    ("MKL_NUM_THREADS", "1"),
+    ("NUMEXPR_NUM_THREADS", "1"),
+    ("VECLIB_MAXIMUM_THREADS", "1"),
+    ("XGBOOST_NUM_THREADS", "1"),
+    ("MALLOC_ARENA_MAX", "2"),
+):
+    os.environ.setdefault(_env_key, _env_val)
+
 import csv
+import ctypes
+import gc
 import json
+import sys
 import re
 import ssl
 import xml.etree.ElementTree as ET
+from collections import OrderedDict
 import numpy as np
 import joblib
 from scipy.sparse import csr_matrix
@@ -111,8 +129,9 @@ MODEL_FILES = {
 }
 
 BEST_MODEL_NAME = "XGBoost"
+MAX_COMPARISON_MODEL_CACHE = 1
 
-model_cache = {}
+model_cache: OrderedDict[str, object] = OrderedDict()
 
 
 # ==================================================
@@ -328,6 +347,17 @@ def firebase_client_config():
 # MODEL LOADER
 # ==================================================
 
+def _enforce_single_thread(estimator):
+    if hasattr(estimator, "n_jobs"):
+        try:
+            estimator.n_jobs = 1
+        except Exception:
+            pass
+    if hasattr(estimator, "named_steps"):
+        for step in estimator.named_steps.values():
+            _enforce_single_thread(step)
+
+
 def get_model(model_name: str):
 
     if model_name not in MODEL_FILES:
@@ -339,8 +369,9 @@ def get_model(model_name: str):
             }
         )
 
-    # Return cached model if already loaded
+    # Return cached model if already loaded (bounded LRU)
     if model_name in model_cache:
+        model_cache.move_to_end(model_name)
         return model_cache[model_name]
 
     filename = MODEL_FILES[model_name]
@@ -358,7 +389,10 @@ def get_model(model_name: str):
     try:
 
         loaded_model = joblib.load(filepath)
+        _enforce_single_thread(loaded_model)
 
+        while len(model_cache) >= MAX_COMPARISON_MODEL_CACHE:
+            model_cache.popitem(last=False)
         model_cache[model_name] = loaded_model
 
         print(f"[OK] Loaded model: {model_name}")
@@ -1598,6 +1632,13 @@ def predict(
     successful_predictions = [
         result for result in all_predictions if result["status"] == "success"
     ]
+    model_cache.clear()
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
     return {
         "smiles": clean_smiles,
@@ -1688,6 +1729,16 @@ def get_model_image(
 final_xgb_model = None
 egfr_xgb_bundle = None
 
+_COX2_MORGAN_GEN = rdFingerprintGenerator.GetMorganGenerator(
+    radius=2,
+    fpSize=2048,
+)
+_EGFR_MORGAN_GEN = rdFingerprintGenerator.GetMorganGenerator(
+    radius=EGFR_FEATURE_CONFIG["radius"],
+    fpSize=EGFR_FEATURE_CONFIG["n_bits"],
+    includeChirality=EGFR_FEATURE_CONFIG["use_chirality"],
+)
+
 
 def load_final_xgb_model():
 
@@ -1695,9 +1746,11 @@ def load_final_xgb_model():
 
     if final_xgb_model is None:
 
-        final_xgb_model = XGBClassifier()
+        model = XGBClassifier(n_jobs=1)
 
-        final_xgb_model.load_model(FINAL_XGB_MODEL_PATH)
+        model.load_model(FINAL_XGB_MODEL_PATH)
+        model.set_params(n_jobs=1)
+        final_xgb_model = model
 
     return final_xgb_model
 
@@ -1706,6 +1759,22 @@ def load_final_xgb_model():
 # SMILES TO MORGAN FINGERPRINT
 # ==================================================
 
+def _mol_to_cox2_fp_row(molecule: Chem.Mol, out: np.ndarray | None = None) -> np.ndarray:
+    fingerprint = _COX2_MORGAN_GEN.GetFingerprint(molecule)
+    if out is None:
+        out = np.zeros((2048,), dtype=np.int8)
+    Chem.DataStructs.ConvertToNumpyArray(fingerprint, out)
+    return out
+
+
+def _mol_to_egfr_fp_row(molecule: Chem.Mol, out: np.ndarray | None = None) -> np.ndarray:
+    fingerprint = _EGFR_MORGAN_GEN.GetFingerprint(molecule)
+    if out is None:
+        out = np.zeros((EGFR_FEATURE_CONFIG["n_bits"],), dtype=np.uint8)
+    Chem.DataStructs.ConvertToNumpyArray(fingerprint, out)
+    return out
+
+
 def smiles_to_morgan_fingerprint(smiles):
 
     molecule = Chem.MolFromSmiles(smiles)
@@ -1713,24 +1782,7 @@ def smiles_to_morgan_fingerprint(smiles):
     if molecule is None:
         raise ValueError("Invalid SMILES representation.")
 
-    generator = rdFingerprintGenerator.GetMorganGenerator(
-        radius=2,
-        fpSize=2048
-    )
-
-    fingerprint = generator.GetFingerprint(molecule)
-
-    fingerprint_array = np.zeros(
-        (2048,),
-        dtype=np.int8
-    )
-
-    Chem.DataStructs.ConvertToNumpyArray(
-        fingerprint,
-        fingerprint_array
-    )
-
-    return fingerprint_array.reshape(1, -1)
+    return _mol_to_cox2_fp_row(molecule).reshape(1, -1)
 
 
 def smiles_to_egfr_morgan_fingerprint(smiles: str):
@@ -1738,17 +1790,7 @@ def smiles_to_egfr_morgan_fingerprint(smiles: str):
     if molecule is None:
         raise ValueError("Invalid SMILES representation.")
 
-    generator = rdFingerprintGenerator.GetMorganGenerator(
-        radius=EGFR_FEATURE_CONFIG["radius"],
-        fpSize=EGFR_FEATURE_CONFIG["n_bits"],
-        includeChirality=EGFR_FEATURE_CONFIG["use_chirality"],
-    )
-    fingerprint = generator.GetFingerprint(molecule)
-    fingerprint_array = np.zeros(
-        (EGFR_FEATURE_CONFIG["n_bits"],),
-        dtype=np.uint8,
-    )
-    Chem.DataStructs.ConvertToNumpyArray(fingerprint, fingerprint_array)
+    fingerprint_array = _mol_to_egfr_fp_row(molecule)
     return csr_matrix(fingerprint_array.reshape(1, -1), dtype=np.uint8)
 
 
@@ -1775,6 +1817,8 @@ def load_egfr_xgb_bundle():
         if not hasattr(bundle["calibrator"], "predict_proba"):
             raise RuntimeError("EGFR calibration object does not support probability predictions.")
 
+        _enforce_single_thread(bundle["estimator"])
+        _enforce_single_thread(bundle["calibrator"])
         egfr_xgb_bundle = bundle
 
     return egfr_xgb_bundle
@@ -1801,15 +1845,18 @@ def predict_final_xgb(
 
     try:
 
-        fingerprint = smiles_to_morgan_fingerprint(smiles)
         molecule = Chem.MolFromSmiles(smiles)
+        if molecule is None:
+            raise ValueError("Invalid SMILES representation.")
+
+        fingerprint = _mol_to_cox2_fp_row(molecule).reshape(1, -1)
 
         model = load_final_xgb_model()
 
-        prediction = int(model.predict(fingerprint)[0])
         model_classes = list(model.classes_)
         active_class_index = model_classes.index(1)
         probability_active = float(model.predict_proba(fingerprint)[0][active_class_index])
+        prediction = 1 if probability_active >= 0.5 else 0
 
         prediction_label = (
             "Active" if prediction == 1 else "Inactive"
@@ -1867,8 +1914,11 @@ def predict_egfr_xgb(
         )
 
     try:
-        fingerprint = smiles_to_egfr_morgan_fingerprint(smiles)
         molecule = Chem.MolFromSmiles(smiles)
+        if molecule is None:
+            raise ValueError("Invalid SMILES representation.")
+
+        fingerprint = csr_matrix(_mol_to_egfr_fp_row(molecule).reshape(1, -1), dtype=np.uint8)
         bundle = load_egfr_xgb_bundle()
 
         estimator = bundle["estimator"]
@@ -1923,16 +1973,14 @@ def predict_egfr_xgb(
 # BATCH MOLECULE SCREENING API
 # ==================================================
 
+BATCH_CHUNK_SIZE = 50
+
+
 @app.post("/api/v1/batch-predict")
 def batch_predict(
     request: BatchPredictRequest,
     _user: dict = Depends(get_firebase_user),
 ):
-    supported_targets = {
-        "COX-2": predict_final_xgb,
-        "EGFR": predict_egfr_xgb,
-    }
-
     if request.target not in {"COX-2", "EGFR", "Both"}:
         raise HTTPException(
             status_code=422,
@@ -1949,93 +1997,174 @@ def batch_predict(
             detail="A batch can contain at most 500 molecules.",
         )
 
-    selected_targets = (
-        list(supported_targets)
-        if request.target == "Both"
-        else [request.target]
-    )
+    run_cox2 = request.target in {"COX-2", "Both"}
+    run_egfr = request.target in {"EGFR", "Both"}
+
+    cox2_model = None
+    cox2_active_idx = 1
+    cox2_load_error = None
+    if run_cox2:
+        try:
+            cox2_model = load_final_xgb_model()
+            cox2_active_idx = list(cox2_model.classes_).index(1)
+        except Exception as err:
+            cox2_load_error = f"Prediction failed: {err}"
+
+    egfr_bundle = None
+    egfr_active_idx = 1
+    egfr_load_error = None
+    if run_egfr:
+        try:
+            egfr_bundle = load_egfr_xgb_bundle()
+            egfr_active_idx = list(egfr_bundle["estimator"].classes_).index(1)
+        except Exception as err:
+            egfr_load_error = f"EGFR prediction failed: {err}"
+
     results = []
+    valid_count = 0
+    invalid_count = 0
 
-    for index, submitted_smiles in enumerate(request.smiles, start=1):
-        clean_smiles = submitted_smiles.strip()
-        molecule = Chem.MolFromSmiles(clean_smiles) if clean_smiles else None
-        if molecule is None:
-            results.append({
-                "index": index,
-                "smiles": submitted_smiles,
-                "validation_status": "invalid",
-                "error_message": (
-                    "SMILES is empty."
-                    if not clean_smiles
-                    else "Invalid SMILES: RDKit could not parse this structure."
-                ),
-                "predictions": {},
-            })
-            continue
+    for chunk_start in range(0, len(request.smiles), BATCH_CHUNK_SIZE):
+        chunk_smiles = request.smiles[chunk_start:chunk_start + BATCH_CHUNK_SIZE]
+        valid_entries = []  # (local_pos, mol)
+        chunk_rows = []
 
-        predictions = {}
-        errors = []
-        prediction_request = PredictRequest(smiles=clean_smiles)
-
-        for target in selected_targets:
-            try:
-                prediction_data = supported_targets[target](prediction_request)
-                predictions[target] = {
-                    "prediction": prediction_data["prediction"],
-                    "probability": prediction_data["probability_active"],
-                    "probability_type": prediction_data.get("probability_type"),
-                    "classification_threshold": prediction_data.get(
-                        "classification_threshold"
+        for local_pos, submitted_smiles in enumerate(chunk_smiles):
+            index = chunk_start + local_pos + 1
+            clean_smiles = submitted_smiles.strip()
+            molecule = Chem.MolFromSmiles(clean_smiles) if clean_smiles else None
+            if molecule is None:
+                invalid_count += 1
+                chunk_rows.append({
+                    "index": index,
+                    "smiles": submitted_smiles,
+                    "validation_status": "invalid",
+                    "error_message": (
+                        "SMILES is empty."
+                        if not clean_smiles
+                        else "Invalid SMILES: RDKit could not parse this structure."
                     ),
-                    "error_message": None,
-                }
-            except HTTPException as error:
-                detail = error.detail
-                message = (
-                    json.dumps(detail, ensure_ascii=False)
-                    if isinstance(detail, (dict, list))
-                    else str(detail)
-                )
-                predictions[target] = {
-                    "prediction": None,
-                    "probability": None,
-                    "probability_type": None,
-                    "classification_threshold": None,
-                    "error_message": message,
-                }
-                errors.append(f"{target}: {message}")
-            except Exception as error:
-                message = f"Unexpected prediction failure: {error}"
-                print(
-                    f"[ERROR] Batch prediction failed for molecule {index}, "
-                    f"target {target}: {error}"
-                )
-                predictions[target] = {
-                    "prediction": None,
-                    "probability": None,
-                    "probability_type": None,
-                    "classification_threshold": None,
-                    "error_message": message,
-                }
-                errors.append(f"{target}: {message}")
+                    "predictions": {},
+                })
+            else:
+                valid_count += 1
+                valid_entries.append((local_pos, molecule))
+                chunk_rows.append({
+                    "index": index,
+                    "smiles": submitted_smiles,
+                    "validation_status": "valid",
+                    "error_message": "",
+                    "predictions": {},
+                })
 
-        results.append({
-            "index": index,
-            "smiles": submitted_smiles,
-            "validation_status": "valid",
-            "error_message": "; ".join(errors),
-            "predictions": predictions,
-        })
+        if valid_entries:
+            n_valid = len(valid_entries)
+            per_entry_errors: list[list[str]] = [[] for _ in range(n_valid)]
+
+            if run_cox2:
+                if cox2_load_error is not None:
+                    for pos, (local_pos, _) in enumerate(valid_entries):
+                        chunk_rows[local_pos]["predictions"]["COX-2"] = {
+                            "prediction": None,
+                            "probability": None,
+                            "probability_type": None,
+                            "classification_threshold": None,
+                            "error_message": cox2_load_error,
+                        }
+                        per_entry_errors[pos].append(f"COX-2: {cox2_load_error}")
+                else:
+                    try:
+                        cox2_matrix = np.zeros((n_valid, 2048), dtype=np.int8)
+                        for pos, (_, mol) in enumerate(valid_entries):
+                            _mol_to_cox2_fp_row(mol, cox2_matrix[pos])
+                        cox2_probs = cox2_model.predict_proba(cox2_matrix)[:, cox2_active_idx]
+                        del cox2_matrix
+                        for pos, (local_pos, _) in enumerate(valid_entries):
+                            prob = float(cox2_probs[pos])
+                            pred_label = "Active" if prob >= 0.5 else "Inactive"
+                            chunk_rows[local_pos]["predictions"]["COX-2"] = {
+                                "prediction": pred_label,
+                                "probability": prob,
+                                "probability_type": "model_probability",
+                                "classification_threshold": 0.5,
+                                "error_message": None,
+                            }
+                    except Exception as error:
+                        message = f"Unexpected prediction failure: {error}"
+                        for pos, (local_pos, _) in enumerate(valid_entries):
+                            chunk_rows[local_pos]["predictions"]["COX-2"] = {
+                                "prediction": None,
+                                "probability": None,
+                                "probability_type": None,
+                                "classification_threshold": None,
+                                "error_message": message,
+                            }
+                            per_entry_errors[pos].append(f"COX-2: {message}")
+
+            if run_egfr:
+                if egfr_load_error is not None:
+                    for pos, (local_pos, _) in enumerate(valid_entries):
+                        chunk_rows[local_pos]["predictions"]["EGFR"] = {
+                            "prediction": None,
+                            "probability": None,
+                            "probability_type": None,
+                            "classification_threshold": None,
+                            "error_message": egfr_load_error,
+                        }
+                        per_entry_errors[pos].append(f"EGFR: {egfr_load_error}")
+                else:
+                    try:
+                        n_bits = EGFR_FEATURE_CONFIG["n_bits"]
+                        egfr_dense = np.zeros((n_valid, n_bits), dtype=np.uint8)
+                        for pos, (_, mol) in enumerate(valid_entries):
+                            _mol_to_egfr_fp_row(mol, egfr_dense[pos])
+                        egfr_sparse = csr_matrix(egfr_dense, dtype=np.uint8)
+                        del egfr_dense
+                        estimator = egfr_bundle["estimator"]
+                        calibrator = egfr_bundle["calibrator"]
+                        threshold = float(egfr_bundle["threshold"])
+                        raw_probs = estimator.predict_proba(egfr_sparse)[:, egfr_active_idx]
+                        del egfr_sparse
+                        cal_probs = calibrator.predict_proba(
+                            np.asarray(raw_probs, dtype=float).reshape(-1, 1)
+                        )[:, 1]
+                        for pos, (local_pos, _) in enumerate(valid_entries):
+                            prob = float(cal_probs[pos])
+                            pred_label = "Active" if prob >= threshold else "Inactive"
+                            chunk_rows[local_pos]["predictions"]["EGFR"] = {
+                                "prediction": pred_label,
+                                "probability": prob,
+                                "probability_type": "calibrated_probability",
+                                "classification_threshold": threshold,
+                                "error_message": None,
+                            }
+                    except Exception as error:
+                        message = f"Unexpected prediction failure: {error}"
+                        for pos, (local_pos, _) in enumerate(valid_entries):
+                            chunk_rows[local_pos]["predictions"]["EGFR"] = {
+                                "prediction": None,
+                                "probability": None,
+                                "probability_type": None,
+                                "classification_threshold": None,
+                                "error_message": message,
+                            }
+                            per_entry_errors[pos].append(f"EGFR: {message}")
+
+            for pos, (local_pos, _) in enumerate(valid_entries):
+                if per_entry_errors[pos]:
+                    chunk_rows[local_pos]["error_message"] = "; ".join(per_entry_errors[pos])
+
+        # Release RDKit Mol references immediately after each chunk
+        del valid_entries
+        results.extend(chunk_rows)
+
+    gc.collect()
 
     return {
         "target": request.target,
         "total": len(results),
-        "valid": sum(
-            result["validation_status"] == "valid" for result in results
-        ),
-        "invalid": sum(
-            result["validation_status"] == "invalid" for result in results
-        ),
+        "valid": valid_count,
+        "invalid": invalid_count,
         "results": results,
     }
 
@@ -2184,14 +2313,15 @@ def download_report_endpoint(
 
     # 1. Gather bioactivity predictions for both targets
     bioactivity_data = {}
+    pred_req = PredictRequest(smiles=smiles)
     try:
-        cox2_res = predict_final_xgb(smiles)
+        cox2_res = predict_final_xgb(pred_req)
         bioactivity_data["COX-2"] = cox2_res
     except Exception as e:
         bioactivity_data["COX-2"] = {"prediction": "Error", "error": str(e)}
 
     try:
-        egfr_res = predict_egfr_xgb(smiles)
+        egfr_res = predict_egfr_xgb(pred_req)
         bioactivity_data["EGFR"] = egfr_res
     except Exception as e:
         bioactivity_data["EGFR"] = {"prediction": "Error", "error": str(e)}
@@ -2228,7 +2358,7 @@ def download_report_endpoint(
         target = request.target or "COX-2"
         try:
             from app.docking_service import run_docking_sync
-            docking_data = run_docking_sync(smiles, target=target, exhaustiveness=2)
+            docking_data = run_docking_sync(smiles, target=target, exhaustiveness=1)
         except Exception as e:
             logger.warning("Synchronous AutoDock Vina execution for report skipped: %s", e)
             docking_data = None
@@ -2249,6 +2379,8 @@ def download_report_endpoint(
             status_code=500,
             detail=f"Failed to compile scientific PDF report: {str(e)}"
         )
+    finally:
+        gc.collect()
 
     safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", (request.name or "Molecule")[:24]).strip("_") or "Molecule"
     filename = f"BAMI_Scientific_Report_{safe_name}.pdf"

@@ -10,8 +10,11 @@ and integration with COX-2 and EGFR bioactivity pipelines.
 
 from __future__ import annotations
 
+import gc
 import json
 import os
+import sys
+import ctypes
 from typing import Any, Callable
 
 import joblib
@@ -108,7 +111,6 @@ def mol_to_svg(mol: Chem.Mol, width: int = 380, height: int = 240) -> str:
 # MODEL CACHING & INFERENCE
 # ==============================================================================
 
-_model_cache: dict[str, dict[str, Any]] = {}
 _cached_metrics: dict[str, Any] | None = None
 
 
@@ -125,17 +127,16 @@ def get_admet_metrics() -> dict[str, Any]:
 
 
 def load_admet_model(endpoint_id: str) -> dict[str, Any] | None:
-    """Load model bundle from disk with in-memory caching."""
-    if endpoint_id in _model_cache:
-        return _model_cache[endpoint_id]
-
+    """Load a single ADMET model bundle lazily on demand and enforce single-threaded inference."""
     file_path = os.path.join(MODELS_DIR, f"{endpoint_id}.joblib")
     if not os.path.exists(file_path):
         return None
 
     try:
         bundle = joblib.load(file_path)
-        _model_cache[endpoint_id] = bundle
+        model = bundle.get("model")
+        if hasattr(model, "n_jobs"):
+            model.n_jobs = 1
         return bundle
     except Exception as err:
         print(f"Error loading ADMET model {endpoint_id}: {err}")
@@ -143,7 +144,7 @@ def load_admet_model(endpoint_id: str) -> dict[str, Any] | None:
 
 
 def run_admet_endpoint(endpoint_id: str, raw_features: np.ndarray) -> dict[str, Any]:
-    """Execute prediction for a single ADMET endpoint."""
+    """Execute prediction for a single ADMET endpoint and immediately release the model bundle."""
     bundle = load_admet_model(endpoint_id)
     if bundle is None:
         return {
@@ -151,51 +152,54 @@ def run_admet_endpoint(endpoint_id: str, raw_features: np.ndarray) -> dict[str, 
             "message": f"Model artifact for {endpoint_id} not found."
         }
 
-    model = bundle["model"]
-    scaler = bundle["scaler"]
-    metadata = bundle["metadata"]
+    try:
+        model = bundle["model"]
+        scaler = bundle["scaler"]
+        metadata = bundle["metadata"]
 
-    # Transform continuous descriptors (features 2048 onwards)
-    fp_part = raw_features[:2048].reshape(1, -1)
-    desc_part = raw_features[2048:].reshape(1, -1)
-    desc_scaled = scaler.transform(desc_part)
-    X_input = np.hstack([fp_part, desc_scaled])
+        # Transform continuous descriptors (features 2048 onwards)
+        fp_part = raw_features[:2048].reshape(1, -1)
+        desc_part = raw_features[2048:].reshape(1, -1)
+        desc_scaled = scaler.transform(desc_part)
+        X_input = np.hstack([fp_part, desc_scaled])
 
-    task_type = metadata.get("task_type", "classification")
+        task_type = metadata.get("task_type", "classification")
 
-    if task_type == "regression":
-        pred_val = float(model.predict(X_input)[0])
-        return {
-            "status": "success",
-            "endpoint_id": endpoint_id,
-            "endpoint_name": metadata.get("endpoint_name"),
-            "category": metadata.get("category"),
-            "task_type": "regression",
-            "predicted_value": round(pred_val, 3),
-            "units": metadata.get("units"),
-            "description": metadata.get("description"),
-            "source": metadata.get("source"),
-            "metrics": metadata.get("metrics", {})
-        }
-    else:
-        pred_class = int(model.predict(X_input)[0])
-        probabilities = model.predict_proba(X_input)[0]
-        prob_positive = float(probabilities[1]) if len(probabilities) > 1 else float(pred_class)
-        prob_negative = float(probabilities[0]) if len(probabilities) > 1 else 1.0 - prob_positive
+        if task_type == "regression":
+            pred_val = float(model.predict(X_input)[0])
+            return {
+                "status": "success",
+                "endpoint_id": endpoint_id,
+                "endpoint_name": metadata.get("endpoint_name"),
+                "category": metadata.get("category"),
+                "task_type": "regression",
+                "predicted_value": round(pred_val, 3),
+                "units": metadata.get("units"),
+                "description": metadata.get("description"),
+                "source": metadata.get("source"),
+                "metrics": metadata.get("metrics", {})
+            }
+        else:
+            pred_class = int(model.predict(X_input)[0])
+            probabilities = model.predict_proba(X_input)[0]
+            prob_positive = float(probabilities[1]) if len(probabilities) > 1 else float(pred_class)
+            prob_negative = float(probabilities[0]) if len(probabilities) > 1 else 1.0 - prob_positive
 
-        return {
-            "status": "success",
-            "endpoint_id": endpoint_id,
-            "endpoint_name": metadata.get("endpoint_name"),
-            "category": metadata.get("category"),
-            "task_type": "classification",
-            "predicted_class": pred_class,
-            "probability_positive": round(prob_positive, 4),
-            "probability_negative": round(prob_negative, 4),
-            "description": metadata.get("description"),
-            "source": metadata.get("source"),
-            "metrics": metadata.get("metrics", {})
-        }
+            return {
+                "status": "success",
+                "endpoint_id": endpoint_id,
+                "endpoint_name": metadata.get("endpoint_name"),
+                "category": metadata.get("category"),
+                "task_type": "classification",
+                "predicted_class": pred_class,
+                "probability_positive": round(prob_positive, 4),
+                "probability_negative": round(prob_negative, 4),
+                "description": metadata.get("description"),
+                "source": metadata.get("source"),
+                "metrics": metadata.get("metrics", {})
+            }
+    finally:
+        del bundle
 
 
 # ==============================================================================
@@ -728,6 +732,13 @@ def predict_admet_for_smiles(
     raw_predictions = {}
     for ep_id in endpoints_to_run:
         raw_predictions[ep_id] = run_admet_endpoint(ep_id, features)
+    del features
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
     # 4. Synthesize risk assessment and clinical interpretations
     synthesis = interpret_admet_results(raw_predictions, descriptors_summary)

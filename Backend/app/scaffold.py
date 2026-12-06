@@ -152,6 +152,18 @@ def extract_substituents(
         return []
 
 
+def _extract_murcko_scaffold(mol: Chem.Mol) -> Chem.Mol | None:
+    """Extract Bemis-Murcko scaffold with fallback for RDKit 2026.09.3 C++ MurckoDecompose bug."""
+    try:
+        return MurckoScaffold.GetScaffoldForMol(mol)
+    except RuntimeError:
+        res = MurckoScaffold._pyGetScaffoldForMol(mol)
+        if res is not None and res.GetNumAtoms() > 0:
+            res.UpdatePropertyCache(strict=False)
+            Chem.GetSymmSSSR(res)
+        return res
+
+
 def analyze_single_scaffold(
     smiles: str,
     name: str = "",
@@ -191,7 +203,7 @@ def analyze_single_scaffold(
 
     if num_rings > 0:
         try:
-            scaffold_mol = MurckoScaffold.GetScaffoldForMol(mol)
+            scaffold_mol = _extract_murcko_scaffold(mol)
             if scaffold_mol is not None and scaffold_mol.GetNumAtoms() > 0:
                 has_scaffold = True
                 scaffold_smiles = Chem.MolToSmiles(scaffold_mol, canonical=True)
