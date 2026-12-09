@@ -405,35 +405,6 @@ CC1=CC=C(C=C1)C2=CC(=NN2C3=CC=C(C=C3)S(=O)(=O)N)C(F)(F)F Celecoxib"
                             </div>
                         </div>
 
-                        <!-- Topological Similarity Matrix (Tanimoto Similarity) -->
-                        <div class="tanimoto-matrix-card">
-                            <div class="matrix-card-header">
-                                <div>
-                                    <h3>Morgan Fingerprint Tanimoto Similarity Matrix</h3>
-                                    <p>Whole-molecule topological structural similarity calculated across all pairs using 2048-bit Morgan fingerprints (radius 2).</p>
-                                </div>
-                            </div>
-
-                            <div class="matrix-table-wrap">
-                                <table class="tanimoto-table" id="tanimoto-matrix-table">
-                                    <!-- Rendered dynamically -->
-                                </table>
-                            </div>
-
-                            <div class="scientific-distinction-callout" role="note">
-                                <div class="callout-icon" aria-hidden="true">💡</div>
-                                <div class="callout-body">
-                                    <h4>Scientific Distinction: Scaffold Matching vs. Molecular Similarity</h4>
-                                    <p id="distinction-note-text">
-                                        <strong>Scaffold matching</strong> identifies 100% equivalence of the central ring-and-linker core. 
-                                        In contrast, <strong>Morgan Fingerprint Tanimoto similarity</strong> measures whole-molecule topological bit overlap, 
-                                        which includes peripheral substituents and functional groups. Two molecules can share an identical core yet have modest whole-molecule 
-                                        similarity if their substituents differ significantly in size, polarity, or branching.
-                                    </p>
-                                </div>
-                            </div>
-                        </div>
-
                     </div>
                 </div>
 
@@ -515,7 +486,7 @@ CC1=CC=C(C=C1)C2=CC(=NN2C3=CC=C(C=C3)S(=O)(=O)N)C(F)(F)F Celecoxib"
     <script src="molecule-suggestions.js?v=35"></script>
 
     <!-- Scaffold Analysis Page Controller -->
-    <script src="scaffold-analysis.js?v=1"></script>
+    <script src="scaffold-analysis.js?v=2"></script>
 
     <!-- Authentication Integration -->
     <script type="module" src="auth.js?v=2"></script>

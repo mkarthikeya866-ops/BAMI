@@ -512,9 +512,6 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         }
 
-        // Render Tanimoto Matrix
-        renderTanimotoMatrix(data.similarity_analysis);
-
         // Scroll to results
         multiResults.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -607,52 +604,6 @@ document.addEventListener('DOMContentLoaded', function () {
         `;
 
         return card;
-    }
-
-    // Render 2D Tanimoto Matrix
-    function renderTanimotoMatrix(simData) {
-        const table = document.getElementById('tanimoto-matrix-table');
-        if (!table || !simData) return;
-
-        const labels = simData.labels || [];
-        const matrix = simData.tanimoto_matrix || [];
-
-        let theadHtml = '<thead><tr><th>Molecule Pair</th>';
-        labels.forEach(function (l) {
-            theadHtml += `<th title="${escapeHtml(l)}">${escapeHtml(truncate(l, 14))}</th>`;
-        });
-        theadHtml += '</tr></thead>';
-
-        let tbodyHtml = '<tbody>';
-        for (let i = 0; i < matrix.length; i++) {
-            const rowLabel = labels[i] || `M${i+1}`;
-            tbodyHtml += `<tr><th class="matrix-row-header" title="${escapeHtml(rowLabel)}">${escapeHtml(truncate(rowLabel, 16))}</th>`;
-
-            for (let j = 0; j < matrix[i].length; j++) {
-                const val = matrix[i][j];
-                const bgStyle = getHeatmapColor(val);
-                tbodyHtml += `
-                    <td class="matrix-cell" style="background-color: ${bgStyle.bg}; color: ${bgStyle.color};" title="${escapeHtml(labels[i])} vs ${escapeHtml(labels[j])}: Tanimoto ${val}">
-                        ${Number(val).toFixed(2)}
-                    </td>
-                `;
-            }
-            tbodyHtml += '</tr>';
-        }
-        tbodyHtml += '</tbody>';
-
-        table.innerHTML = theadHtml + tbodyHtml;
-    }
-
-    // Heatmap cell color generator based on Tanimoto score (0.0 to 1.0)
-    function getHeatmapColor(val) {
-        const num = Number(val);
-        if (num >= 0.99) return { bg: '#581C87', color: '#FFFFFF' }; // 1.0 identical
-        if (num >= 0.70) return { bg: '#7E22CE', color: '#FFFFFF' }; // 0.7 - 0.9 high similarity
-        if (num >= 0.50) return { bg: '#A855F7', color: '#FFFFFF' }; // 0.5 - 0.7 moderate
-        if (num >= 0.35) return { bg: '#DDD6FE', color: '#3B0764' }; // 0.35 - 0.5 low-moderate
-        if (num >= 0.20) return { bg: '#EDE9FE', color: '#4C1D95' }; // 0.2 - 0.35 weak
-        return { bg: '#F8F6FC', color: '#6B5E82' };                 // < 0.2 remote
     }
 
     // Check for preloaded SMILES in URL params
