@@ -49,7 +49,7 @@ import joblib
 from scipy.sparse import csr_matrix
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request as UrlRequest, urlopen
 from rdkit.Chem import rdFingerprintGenerator
 from xgboost import XGBClassifier
 import dotenv
@@ -621,7 +621,7 @@ def analyze_drug_likeness(
 def request_external_json(
     url: str, source: str, timeout_seconds: int = 20
 ) -> dict:
-    request = Request(
+    request = UrlRequest(
         url,
         headers={
             "Accept": "application/json",
@@ -666,7 +666,7 @@ def request_pubchem_json(url: str) -> dict:
 
 
 def request_external_text(url: str, source: str) -> str:
-    request = Request(
+    request = UrlRequest(
         url,
         headers={
             "Accept": "application/xml, text/xml, */*",
